@@ -1,0 +1,1564 @@
+;============================================================================
+; EO-TI: an Endless Online demake for the TI-83 Plus
+;
+; Real EO maps (192 = new character's room, 190 = the village outside) and
+; real EO graphics, converted by tools/build_data.py into 4-level greyscale:
+; EO's own isometric view at 1/4 scale (a 64x32 ground tile becomes 16x8).
+;
+; Hardware only, no OS calls: LCD ports $10/$11, keypad port $01, IM 2
+; timer interrupt for greyscale (planes A weight 2, B weight 1, shown A,A,B).
+; MirageOS-style header (runs from MirageOS / Doors CS, archived or not).
+;
+; Keys: arrows walk (EO directions), CLEAR quits.
+;============================================================================
+.nolist
+#include "ti83plus.inc"
+.list
+
+PLANE0      = plotSScreen       ; 768 bytes each
+PLANE1      = saveSScreen
+PLANE2      = appBackUpScreen
+SIDE_A      = tempSwapArea      ; 64 bytes: 13th render column, plane A
+SIDE_B      = tempSwapArea+64   ; 64 bytes: same, plane B
+IVT         = $8B00             ; IM 2 table (257 x $8A) inside statVars
+ISRJP       = $8A8A             ; jp isr
+frame_count = $8A40             ; 2 bytes, game frames drawn
+ticks       = $8A42             ; 2 bytes, timer interrupts
+
+FRAME_TICKS = 9                 ; 118 Hz ticks per game frame (~68 ms)
+NENT        = 4                 ; player + up to 3 NPCs
+ENT_SIZE    = 16
+E_X         = 0
+E_Y         = 1
+E_DIR       = 2
+E_STEP      = 3                 ; substeps still to go (4..0)
+E_FRAME     = 4                 ; 0 stand, 1..4 walk
+E_SET       = 5                 ; sprite set pointer (0 = unused slot)
+E_TIMER     = 7
+E_BOX       = 8                 ; wander box x0,y0,x1,y1
+E_SX        = 12                ; screen x of tile centre (signed 16)
+E_SY        = 14                ; screen y of tile centre (signed 16)
+
+ .org userMem-2
+ .db $BB,$6D
+ ; MirageOS header: ret, type 1, 15x15 icon, description
+ ret
+ .db 1
+ .db $00,$00,$07,$C0,$18,$30,$20,$08,$40,$04,$40,$04,$80,$02,$80,$02
+ .db $80,$02,$40,$04,$40,$04,$20,$08,$18,$30,$07,$C0,$00,$00
+ .db "EO TI-83+ demake",0
+
+start:
+ di
+ ld (save_sp),sp
+ ; IM 2 vector table
+ ld hl,IVT
+ ld de,IVT+1
+ ld bc,256
+ ld (hl),$8A
+ ldir
+ ld a,$C3
+ ld (ISRJP),a
+ ld hl,isr
+ ld (ISRJP+1),hl
+ ld a,IVT>>8
+ ld i,a
+ im 2
+ ld a,$06                       ; memory map mode 0, timer speed 3 (~118 Hz)
+ out (4),a
+ ld a,$08
+ out (3),a
+ ld a,$0A                       ; timer 1 interrupt only (no ON key int)
+ out (3),a
+ call lcd_busy
+ ld a,$01                       ; 8-bit transfers
+ out ($10),a
+ call lcd_busy
+ ld a,$05                       ; X (row) auto-increment
+ out ($10),a
+ call lcd_busy
+ ld a,$03                       ; display on
+ out ($10),a
+ ; clear planes
+ ld hl,PLANE0 \ call clear768
+ ld hl,PLANE1 \ call clear768
+ ld hl,PLANE2 \ call clear768
+ ld hl,plane3 \ call clear768
+ ld hl,PLANE0 \ ld (disp_a),hl
+ ld hl,PLANE1 \ ld (disp_b),hl
+ ld hl,PLANE2 \ ld (back_a),hl
+ ld hl,plane3 \ ld (back_b),hl
+ xor a
+ ld (flip_req),a
+ ld (gphase),a
+ ld (gthird),a
+ ld hl,$ACE1
+ ld (seed),hl
+ ei
+
+ ; player starts in the room on the new character spawn (6,6), facing down
+ ld ix,ents
+ ld (ix+E_X),6
+ ld (ix+E_Y),6
+ ld (ix+E_DIR),0
+ xor a
+ call load_map
+ ld hl,(ticks)
+ ld (next_tick),hl
+
+game_loop:
+ ld hl,(frame_count)
+ inc hl
+ ld (frame_count),hl
+ call read_keys
+ bit 6,b                        ; CLEAR
+ jp nz,quit
+ call update_player
+ call update_npcs
+ call place_entities
+ call render_bg
+ call shift_bg
+ call draw_entities
+ call flip
+ ; frame pacing
+ ld hl,(next_tick)
+ ld de,FRAME_TICKS
+ add hl,de
+ ld (next_tick),hl
+wait_tick:
+ ld hl,(ticks)
+ ld de,(next_tick)
+ or a
+ sbc hl,de
+ jr nc,game_loop
+ halt
+ jr wait_tick
+
+quit:
+ di
+ im 1
+ ld a,$0B
+ out (3),a
+ ld iy,flags
+ res statsValid,(iy+statFlags)
+ ld hl,PLANE0 \ call clear768
+ ld hl,PLANE1 \ call clear768
+ ld hl,PLANE2 \ call clear768
+ call lcd_clear
+ ld sp,(save_sp)
+ ei
+ ret
+
+;----------------------------------------------------------------------------
+; interrupt: tick, then copy a third of one plane (4 byte columns) to the LCD
+; 9 phases: A thirds 0,1,2, A thirds 0,1,2, B thirds 0,1,2 -> A shown 2/3 of
+; the time, B 1/3: darkness = (2A + B) / 3. Buffers swap on screen starts.
+;----------------------------------------------------------------------------
+isr:
+ ex af,af'
+ exx
+ ld a,$08
+ out (3),a
+ ld a,$0A
+ out (3),a
+ ld hl,(ticks)
+ inc hl
+ ld (ticks),hl
+ ld a,(flip_req)
+ or a
+ jr z,isr_noflip
+ ld hl,(disp_a)
+ ld de,(back_a)
+ ld (disp_a),de
+ ld (back_a),hl
+ ld hl,(disp_b)
+ ld de,(back_b)
+ ld (disp_b),de
+ ld (back_b),hl
+ xor a
+ ld (flip_req),a
+isr_noflip:
+ ld a,(gthird)
+ add a,a
+ add a,a
+ ld d,a                         ; first LCD column (0, 4, 8)
+ ld a,(gphase)
+ cp 6
+ ld hl,(disp_a)
+ jr c,isr_pa
+ ld hl,(disp_b)
+isr_pa:
+ ld a,l
+ add a,d
+ ld l,a
+ jr nc,$+3
+ inc h
+ ld e,4
+isr_col:
+ push de
+ push hl
+ in a,($10) \ rla \ jr c,$-3
+ ld a,$20
+ add a,d
+ out ($10),a
+ in a,($10) \ rla \ jr c,$-3
+ ld a,$80
+ out ($10),a
+ ld de,12
+isr_row:
+#include "lcdcol.inc"
+ pop hl
+ inc hl
+ pop de
+ inc d
+ dec e
+ jp nz,isr_col
+ ld a,(gthird)
+ inc a
+ cp 3
+ jr c,$+3
+ xor a
+ ld (gthird),a
+ ld a,(gphase)
+ inc a
+ cp 9
+ jr c,$+3
+ xor a
+ ld (gphase),a
+ exx
+ ex af,af'
+ ei
+ reti
+
+;----------------------------------------------------------------------------
+lcd_busy:
+ in a,($10)
+ rla
+ jr c,lcd_busy
+ ret
+
+lcd_clear:                      ; blank the LCD directly (on exit)
+ ld d,0
+lc_col:
+ call lcd_busy
+ ld a,$20
+ add a,d
+ out ($10),a
+ call lcd_busy
+ ld a,$80
+ out ($10),a
+ ld b,64
+lc_row:
+ call lcd_busy
+ xor a
+ out ($11),a
+ djnz lc_row
+ inc d
+ ld a,d
+ cp 12
+ jr c,lc_col
+ ret
+
+clear768:                       ; hl = buffer
+ ld (hl),0
+ ld d,h
+ ld e,l
+ inc de
+ ld bc,767
+ ldir
+ ret
+
+; request a buffer swap and wait until the interrupt has done it
+flip:
+ ld a,1
+ ld (flip_req),a
+flip_wait:
+ halt
+ ld a,(flip_req)
+ or a
+ jr nz,flip_wait
+ ret
+
+;----------------------------------------------------------------------------
+; keys: b = group $FD (bit0 ENTER, bit6 CLEAR), c = arrows (bit0 down,
+; bit1 left, bit2 right, bit3 up), both active high
+;----------------------------------------------------------------------------
+read_keys:
+ ld a,$FF
+ out (1),a
+ ld a,$FE
+ out (1),a
+ push af \ pop af \ push af \ pop af
+ in a,(1)
+ cpl
+ ld c,a
+ ld a,$FF
+ out (1),a
+ ld a,$FD
+ out (1),a
+ push af \ pop af \ push af \ pop af
+ in a,(1)
+ cpl
+ ld b,a
+ ld a,$FF
+ out (1),a
+ ret
+
+;----------------------------------------------------------------------------
+; maps
+;----------------------------------------------------------------------------
+; a = map index; player (ents) x/y/dir already set
+load_map:
+ ld (cur_map),a
+ add a,a
+ ld l,a
+ ld h,0
+ ld de,map_table
+ add hl,de
+ ld a,(hl)
+ inc hl
+ ld h,(hl)
+ ld l,a
+ ld de,m_hdr
+ ld bc,M_HDR_SIZE
+ ldir
+ ; player idle
+ ld ix,ents
+ ld (ix+E_STEP),0
+ ld (ix+E_FRAME),0
+ ld hl,spr_player
+ ld (ix+E_SET),l
+ ld (ix+E_SET+1),h
+ ; clear NPC slots
+ ld hl,ents+ENT_SIZE
+ ld b,(NENT-1)*ENT_SIZE
+lm_clr:
+ ld (hl),0
+ inc hl
+ djnz lm_clr
+ ; NPCs from the map list: dw set; db x,y,bx0,by0,bx1,by1
+ ld hl,(m_npcs)
+ ld b,(hl)
+ inc hl
+ ld ix,ents+ENT_SIZE
+ ld a,b
+ or a
+ ret z
+lm_npc:
+ ld a,(hl) \ ld (ix+E_SET),a \ inc hl
+ ld a,(hl) \ ld (ix+E_SET+1),a \ inc hl
+ ld a,(hl) \ ld (ix+E_X),a \ inc hl
+ ld a,(hl) \ ld (ix+E_Y),a \ inc hl
+ ld a,(hl) \ ld (ix+E_BOX),a \ inc hl
+ ld a,(hl) \ ld (ix+E_BOX+1),a \ inc hl
+ ld a,(hl) \ ld (ix+E_BOX+2),a \ inc hl
+ ld a,(hl) \ ld (ix+E_BOX+3),a \ inc hl
+ ld (ix+E_DIR),0
+ ld (ix+E_STEP),0
+ ld (ix+E_FRAME),0
+ ld a,b
+ add a,a
+ add a,a
+ add a,3
+ ld (ix+E_TIMER),a
+ ld de,ENT_SIZE
+ add ix,de
+ djnz lm_npc
+ ret
+
+; grid value at (d=x, e=y): 0 blocked / outside, 1 walkable, 2+ warp index+2
+grid_at:
+ ld a,(m_rx0)
+ ld c,a
+ ld a,d
+ sub c
+ jr c,ga_out
+ ld c,a                         ; c = x - rx0
+ ld a,(m_rw)
+ dec a
+ cp c
+ jr c,ga_out
+ ld a,(m_ry0)
+ ld b,a
+ ld a,e
+ sub b
+ jr c,ga_out
+ ld b,a                         ; b = y - ry0
+ ld a,(m_rh)
+ dec a
+ cp b
+ jr c,ga_out
+ ; hl = grid + b*rw + c
+ ld hl,(m_grid)
+ ld a,b
+ or a
+ jr z,ga_add
+ push de
+ ld a,(m_rw)
+ ld e,a
+ ld d,0
+ga_mul:
+ add hl,de
+ djnz ga_mul
+ pop de
+ga_add:
+ ld b,0
+ add hl,bc
+ ld a,(hl)
+ ret
+ga_out:
+ xor a
+ ret
+
+; is any entity (other than ix) standing on (d, e)?  nz = occupied
+occupied:
+ push ix
+ pop hl
+ ld (occ_self),hl
+ ld hl,ents
+ ld b,NENT
+oc_loop:
+ push hl
+ inc hl \ inc hl \ inc hl \ inc hl \ inc hl
+ ld a,(hl) \ inc hl \ or (hl)   ; set pointer non-zero?
+ pop hl
+ jr z,oc_next
+ ld a,(occ_self)
+ cp l
+ jr nz,oc_cmp
+ ld a,(occ_self+1)
+ cp h
+ jr z,oc_next
+oc_cmp:
+ ld a,(hl)
+ cp d
+ jr nz,oc_next
+ inc hl
+ ld a,(hl)
+ dec hl
+ cp e
+ jr nz,oc_next
+ or 1
+ ret
+oc_next:
+ push de
+ ld de,ENT_SIZE
+ add hl,de
+ pop de
+ djnz oc_loop
+ xor a
+ ret
+
+; target tile of entity ix moving in direction a -> d, e
+dir_target:
+ ld d,(ix+E_X)
+ ld e,(ix+E_Y)
+ or a
+ jr nz,dt1
+ inc e                          ; down: y+1
+ ret
+dt1:
+ dec a
+ jr nz,dt2
+ dec d                          ; left: x-1
+ ret
+dt2:
+ dec a
+ jr nz,dt3
+ dec e                          ; up: y-1
+ ret
+dt3:
+ inc d                          ; right: x+1
+ ret
+
+; try to start a move of entity ix in direction a (also turns it)
+; returns nz if moving
+try_move:
+ ld (ix+E_DIR),a
+ call dir_target
+ push de
+ call grid_at
+ pop de
+ or a
+ ret z
+ call occupied
+ jr nz,tm_no
+ ld (ix+E_X),d
+ ld (ix+E_Y),e
+ ld (ix+E_STEP),4
+ or 1
+ ret
+tm_no:
+ xor a
+ ret
+
+; advance an entity's step; frame follows
+step_entity:
+ ld a,(ix+E_STEP)
+ or a
+ jr z,se_idle
+ dec a
+ ld (ix+E_STEP),a
+ neg
+ add a,4
+ ld (ix+E_FRAME),a
+ ret
+se_idle:
+ ld (ix+E_FRAME),0
+ ret
+
+;----------------------------------------------------------------------------
+update_player:
+ ld ix,ents
+ ld a,(ix+E_STEP)
+ or a
+ jr nz,up_step
+ ; idle: arrow keys (EO: up = y-1, down = y+1, left = x-1, right = x+1)
+ ld a,c
+ bit 3,a
+ ld b,2
+ jr nz,up_go
+ bit 0,a
+ ld b,0
+ jr nz,up_go
+ bit 1,a
+ ld b,1
+ jr nz,up_go
+ bit 2,a
+ ld b,3
+ jr nz,up_go
+ ld (ix+E_FRAME),0
+ ret
+up_go:
+ ld a,b
+ call try_move
+ jr nz,up_step
+ ld (ix+E_FRAME),0
+ ret
+up_step:
+ call step_entity
+ ld a,(ix+E_STEP)
+ or a
+ ret nz
+ ; arrived: warp?
+ ld d,(ix+E_X)
+ ld e,(ix+E_Y)
+ call grid_at
+ cp 2
+ ret c
+ sub 2
+ add a,a
+ add a,a
+ ld e,a
+ ld d,0
+ ld hl,(m_warps)
+ add hl,de
+ ld a,(hl) \ inc hl             ; target map
+ ld d,(hl) \ inc hl
+ ld e,(hl) \ inc hl
+ ld c,(hl)
+ ld (ix+E_X),d
+ ld (ix+E_Y),e
+ ld (ix+E_DIR),c
+ jp load_map
+
+;----------------------------------------------------------------------------
+update_npcs:
+ ld ix,ents+ENT_SIZE
+ ld b,NENT-1
+un_loop:
+ push bc
+ ld a,(ix+E_SET)
+ or (ix+E_SET+1)
+ jr z,un_next
+ ld a,(ix+E_STEP)
+ or a
+ jr nz,un_step
+ dec (ix+E_TIMER)
+ jr nz,un_idle
+ call rand
+ ld c,a
+ and 31
+ add a,12
+ ld (ix+E_TIMER),a
+ ld a,c
+ rlca \ rlca \ rlca
+ and 3
+ push af
+ call dir_target
+ call in_box
+ pop bc                         ; b = direction
+ jr nc,un_turn
+ ld a,b
+ call try_move
+ jr nz,un_step
+ jr un_idle
+un_turn:
+ ld (ix+E_DIR),b
+un_idle:
+ ld (ix+E_FRAME),0
+ jr un_next
+un_step:
+ call step_entity
+un_next:
+ ld de,ENT_SIZE
+ add ix,de
+ pop bc
+ djnz un_loop
+ ret
+
+; carry set if (d, e) inside the entity's wander box
+in_box:
+ ld a,d
+ cp (ix+E_BOX)
+ jr c,ib_no
+ ld a,(ix+E_BOX+2)
+ cp d
+ jr c,ib_no
+ ld a,e
+ cp (ix+E_BOX+1)
+ jr c,ib_no
+ ld a,(ix+E_BOX+3)
+ cp e
+ jr c,ib_no
+ scf
+ ret
+ib_no:
+ or a
+ ret
+
+rand:                           ; 16-bit xorshift, a = high byte
+ ld hl,(seed)
+ ld a,h
+ rra
+ ld a,l
+ rra
+ xor h
+ ld h,a
+ ld a,l
+ rra
+ ld a,h
+ rra
+ xor l
+ ld l,a
+ xor h
+ ld h,a
+ ld (seed),hl
+ ret
+
+;----------------------------------------------------------------------------
+; screen positions and camera
+; per-substep pixel motion for directions down, left, up, right
+;----------------------------------------------------------------------------
+dir_dx: .db -2,-2,2,2
+dir_dy: .db 1,-1,-1,1
+
+; hl = -(step * per-substep delta) for entity ix: returns de = offx, hl = offy
+step_offset:
+ ld a,(ix+E_STEP)
+ or a
+ jr nz,so_mov
+ ld de,0
+ ld hl,0
+ ret
+so_mov:
+ ld b,a
+ ld e,(ix+E_DIR)
+ ld d,0
+ ld hl,dir_dx
+ add hl,de
+ ld c,(hl)                      ; dx per substep
+ ld hl,dir_dy
+ add hl,de
+ ld d,(hl)                      ; dy per substep
+ xor a
+ ld e,a
+so_l:
+ sub c                          ; a -= dx
+ push af
+ ld a,e
+ sub d                          ; e -= dy
+ ld e,a
+ pop af
+ djnz so_l
+ ; a = offx, e = offy (8-bit signed)
+ ld l,e
+ ld h,0
+ bit 7,l
+ jr z,$+3
+ dec h
+ ld e,a
+ ld d,0
+ bit 7,e
+ jr z,$+3
+ dec d
+ ret
+
+; compute camera and every entity's screen centre
+place_entities:
+ ld ix,ents
+ call step_offset
+ ld (p_offx),de
+ ld (p_offy),hl
+ ; camera: camx = cx0 + 8(x - y) + offx ; camy = cy0 + 4(x + y) + offy
+ ld a,(ix+E_X)
+ sub (ix+E_Y)
+ ld l,a
+ rla
+ sbc a,a
+ ld h,a
+ add hl,hl \ add hl,hl \ add hl,hl
+ ld de,(m_cx0)
+ add hl,de
+ ld de,(p_offx)
+ add hl,de
+ ld (camx),hl
+ ld a,(ix+E_X)
+ add a,(ix+E_Y)
+ ld l,a
+ ld h,0
+ add hl,hl \ add hl,hl
+ ld de,(m_cy0)
+ add hl,de
+ ld de,(p_offy)
+ add hl,de
+ ld (camy),hl
+ ; entities: sx = PX + 8((x-y) - (px-py)) + offx - p_offx
+ ld a,(ents+E_X)
+ ld hl,ents+E_Y
+ sub (hl)
+ ld (p_diff),a
+ ld a,(ents+E_X)
+ add a,(hl)
+ ld (p_sum),a
+ ld b,NENT
+pe_loop:
+ push bc
+ ld a,(ix+E_SET)
+ or (ix+E_SET+1)
+ jr z,pe_next
+ call step_offset
+ push hl
+ ; x
+ ld a,(ix+E_X)
+ sub (ix+E_Y)
+ ld hl,p_diff
+ sub (hl)
+ ld l,a
+ rla
+ sbc a,a
+ ld h,a
+ add hl,hl \ add hl,hl \ add hl,hl
+ add hl,de
+ ld de,(p_offx)
+ or a
+ sbc hl,de
+ ld de,PX
+ add hl,de
+ ld (ix+E_SX),l
+ ld (ix+E_SX+1),h
+ ; y
+ ld a,(ix+E_X)
+ add a,(ix+E_Y)
+ ld hl,p_sum
+ sub (hl)
+ ld l,a
+ rla
+ sbc a,a
+ ld h,a
+ add hl,hl \ add hl,hl
+ pop de
+ add hl,de
+ ld de,(p_offy)
+ or a
+ sbc hl,de
+ ld de,PY
+ add hl,de
+ ld (ix+E_SY),l
+ ld (ix+E_SY+1),h
+pe_next:
+ ld de,ENT_SIZE
+ add ix,de
+ pop bc
+ djnz pe_loop
+ ret
+
+;----------------------------------------------------------------------------
+; background: cells of the current map into the back planes (+ side column)
+;----------------------------------------------------------------------------
+render_bg:
+ ld hl,(camx)
+ ld a,l
+ and 7
+ ld (shift),a
+ srl h \ rr l
+ srl h \ rr l
+ srl h \ rr l
+ ld a,(shift)
+ cp 6
+ jr nz,rb_c0
+ inc hl                         ; s = 6: main columns start one cell right
+rb_c0:
+ ld (col0),hl
+ ld hl,(camy)
+ ld a,l
+ and 7
+ ld (line0),a
+ srl h \ rr l
+ srl h \ rr l
+ srl h \ rr l
+ ld (crow0),hl
+ ; first cell row: lo_row = m_cells + crow0*W, hi_row = m_hib + crow0*BW
+ ld b,l
+ ld a,(m_w)
+ ld e,a
+ ld d,0
+ ld hl,(m_cells)
+ inc b
+ jr rb_m1e
+rb_m1:
+ add hl,de
+rb_m1e:
+ djnz rb_m1
+ ld (lo_row),hl
+ ld a,(crow0)
+ ld b,a
+ ld a,(m_bw)
+ ld e,a
+ ld d,0
+ ld hl,(m_hib)
+ inc b
+ jr rb_m2e
+rb_m2:
+ add hl,de
+rb_m2e:
+ djnz rb_m2
+ ld (hi_row),hl
+ xor a
+ ld (rcol),a
+rb_col:
+ ld a,(rcol)
+ cp 12
+ jr z,rb_side
+ ld e,a
+ ld d,0
+ ld hl,(col0)
+ add hl,de
+ call col_setup
+ ld a,(rcol)
+ ld e,a
+ ld d,0
+ ld ix,(back_a)
+ add ix,de
+ ld iy,(back_b)
+ add iy,de
+ call render_column_fast
+ ld hl,rcol
+ inc (hl)
+ jr rb_col
+rb_side:
+ ld a,(shift)
+ or a
+ ret z
+ ld hl,(col0)
+ cp 6
+ jr z,rb_left
+ ld de,12
+ add hl,de
+ jr rb_sgo
+rb_left:
+ dec hl
+rb_sgo:
+ call col_setup
+ ld hl,SIDE_A
+ ld (dst_a),hl
+ ld iy,SIDE_B
+ ld a,(line0)
+ ld (rline),a
+ ld a,64
+ jp render_column_slow
+
+; per-column cell pointers for map column hl
+col_setup:
+ push hl
+ ld de,(lo_row)
+ add hl,de
+ ld (lo_ptr),hl
+ pop hl
+ ld a,l
+ and 7
+ ld b,a
+ inc b
+ ld a,$80
+cs_m:
+ rlca
+ djnz cs_m
+ ld (cmask),a                   ; 1 << (col & 7)
+ srl h \ rr l
+ srl h \ rr l
+ srl h \ rr l
+ ld de,(hi_row)
+ add hl,de
+ ld (hi_ptr),hl
+ ret
+
+; hl = data of the next cell down this column; advances the pointers a row
+next_cell:
+ ld hl,(lo_ptr)
+ ld c,(hl)
+ ld a,(m_w)
+ add a,l
+ ld l,a
+ jr nc,$+3
+ inc h
+ ld (lo_ptr),hl
+ ld hl,(hi_ptr)
+ ld b,(hl)
+ ld a,(m_bw)
+ add a,l
+ ld l,a
+ jr nc,$+3
+ inc h
+ ld (hi_ptr),hl
+ ld a,(cmask)
+ and b
+ ld h,0
+ jr z,$+3
+ inc h
+ ld l,c
+ add hl,hl \ add hl,hl \ add hl,hl \ add hl,hl
+ ld de,(m_cbase)
+ add hl,de
+ ret
+
+; one 64-row main column: ix = plane A column top, iy = plane B column top
+render_column_fast:
+ call next_cell
+ ld a,(line0)
+ ld b,a
+ or l
+ ld l,a                         ; hl = cell + line0 (A rows)
+ ld d,h
+ add a,8
+ ld e,a                         ; de = cell + 8 + line0 (B rows)
+ ld a,b
+ or a
+ jr z,rcf_e0
+ push hl
+ push de
+ ld l,b
+ ld h,0
+ add hl,hl
+ add hl,hl
+ ld d,h
+ ld e,l
+ add hl,hl
+ add hl,de                      ; hl = 12 * line0
+ ex de,hl
+ push ix
+ pop hl
+ or a
+ sbc hl,de
+ push hl
+ pop ix
+ push iy
+ pop hl
+ or a
+ sbc hl,de
+ push hl
+ pop iy
+ pop de
+ pop hl
+rcf_e0:
+ push hl
+ ld a,b
+ add a,a
+ ld c,a
+ add a,a
+ add a,a
+ add a,c                        ; 10 bytes per unrolled line
+ ld hl,blk8
+ add a,l
+ ld l,a
+ jr nc,$+3
+ inc h
+ ld (rcf_call+1),hl
+ pop hl
+rcf_call:
+ call blk8
+ ld bc,96
+ add ix,bc
+ add iy,bc
+ ld b,7
+rcf_full:
+ push bc
+ call next_cell
+ ld d,h
+ ld a,l
+ or 8
+ ld e,a
+ call blk8
+ ld bc,96
+ add ix,bc
+ add iy,bc
+ pop bc
+ djnz rcf_full
+ ld a,(line0)
+ or a
+ ret z
+ ld b,a
+ push bc
+ call next_cell
+ pop bc
+ ld d,h
+ ld a,l
+ or 8
+ ld e,a
+rcf_bot:
+ ld a,(hl)
+ ld (ix+0),a
+ ld a,(de)
+ ld (iy+0),a
+ inc l
+ inc e
+ push de
+ ld de,12
+ add ix,de
+ add iy,de
+ pop de
+ djnz rcf_bot
+ ret
+
+; 8 rows of one cell: (hl) -> (ix + 12k), (de) -> (iy + 12k)
+blk8:
+ ld a,(hl) \ ld (ix+0),a \ ld a,(de) \ ld (iy+0),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+12),a \ ld a,(de) \ ld (iy+12),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+24),a \ ld a,(de) \ ld (iy+24),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+36),a \ ld a,(de) \ ld (iy+36),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+48),a \ ld a,(de) \ ld (iy+48),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+60),a \ ld a,(de) \ ld (iy+60),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+72),a \ ld a,(de) \ ld (iy+72),a \ inc l \ inc e
+ ld a,(hl) \ ld (ix+84),a \ ld a,(de) \ ld (iy+84),a \ inc l \ inc e
+ ret
+
+; the 13th (side) column, stride 1: (dst_a) and iy, a = rows, (rline) = first line
+render_column_slow:
+ ld (rleft),a
+rcs_cell:
+ call next_cell
+ ld a,(rline)
+ or l
+ ld l,a
+ ld a,(rline)
+ neg
+ add a,8
+ ld b,a
+ ld a,(rleft)
+ cp b
+ jr nc,$+3
+ ld b,a
+ ld a,(rleft)
+ sub b
+ ld (rleft),a
+ ld de,(dst_a)
+rcs_line:
+ ld a,(hl)
+ ld (de),a
+ set 3,l
+ ld a,(hl)
+ ld (iy+0),a
+ res 3,l
+ inc l
+ inc de
+ inc iy
+ djnz rcs_line
+ ld (dst_a),de
+ xor a
+ ld (rline),a
+ ld a,(rleft)
+ or a
+ jr nz,rcs_cell
+ ret
+
+;----------------------------------------------------------------------------
+; horizontal sub-cell shift of the back planes (s = 0, 2, 4, 6)
+;----------------------------------------------------------------------------
+shift_bg:
+ ld a,(shift)
+ or a
+ ret z
+ ld hl,(back_a)
+ ld de,SIDE_A
+ call shift_plane
+ ld hl,(back_b)
+ ld de,SIDE_B
+ ; fall through
+shift_plane:                    ; hl = plane, de = side column
+ ld b,64
+sp_row:
+ push bc
+ push hl
+ push de
+ ld a,(shift)
+ cp 4
+ jr z,sp_4
+ jr c,sp_2
+ ; s = 6: two right shifts of [side, row0..row11]
+ call sp_r1
+ pop de \ pop hl \ push hl \ push de
+ call sp_r1
+ jr sp_done
+sp_2:
+ ld bc,11
+ add hl,bc
+ push hl
+ call sp_l1
+ pop hl
+ pop de \ push de
+ call sp_l1
+ jr sp_done
+sp_4:
+ ; nibble shift with rld, right to left starting at the side byte
+ ex de,hl
+ rld                            ; a low nibble = side high nibble
+ ex de,hl
+ ld de,11
+ add hl,de
+ rld \ dec hl \ rld \ dec hl \ rld \ dec hl \ rld \ dec hl
+ rld \ dec hl \ rld \ dec hl \ rld \ dec hl \ rld \ dec hl
+ rld \ dec hl \ rld \ dec hl \ rld \ dec hl \ rld
+sp_done:
+ pop de
+ pop hl
+ inc de
+ ld bc,12
+ add hl,bc
+ pop bc
+ djnz sp_row
+ ret
+
+sp_l1:                          ; 1-bit left shift: hl = row+11, de = side (right of it)
+ ex de,hl
+ or a
+ rl (hl)
+ ex de,hl
+ rl (hl) \ dec hl \ rl (hl) \ dec hl \ rl (hl) \ dec hl \ rl (hl) \ dec hl
+ rl (hl) \ dec hl \ rl (hl) \ dec hl \ rl (hl) \ dec hl \ rl (hl) \ dec hl
+ rl (hl) \ dec hl \ rl (hl) \ dec hl \ rl (hl) \ dec hl \ rl (hl)
+ ret
+
+sp_r1:                          ; 1-bit right shift of [side (de), row (hl)]
+ ex de,hl
+ or a
+ rr (hl)
+ ex de,hl
+ rr (hl) \ inc hl \ rr (hl) \ inc hl \ rr (hl) \ inc hl \ rr (hl) \ inc hl
+ rr (hl) \ inc hl \ rr (hl) \ inc hl \ rr (hl) \ inc hl \ rr (hl) \ inc hl
+ rr (hl) \ inc hl \ rr (hl) \ inc hl \ rr (hl) \ inc hl \ rr (hl)
+ ret
+
+;----------------------------------------------------------------------------
+; sprites
+;----------------------------------------------------------------------------
+; draw every entity, back to front by screen y
+draw_entities:
+ ld a,$FF
+ ld (drawn),a                   ; bit set = still to draw
+de_pick:
+ ld hl,$7FFF
+ ld (best_y),hl
+ ld a,$FF
+ ld (best_i),a
+ ld ix,ents
+ ld c,0
+de_scan:
+ ld a,(drawn)
+ ld b,c
+ inc b
+ rrca
+ djnz $-1
+ ; carry = bit c of drawn (after rotating c+1 times the bit lands in carry)
+ jr nc,de_skip
+ ld a,(ix+E_SET)
+ or (ix+E_SET+1)
+ jr z,de_skip
+ ld l,(ix+E_SY)
+ ld h,(ix+E_SY+1)
+ ld de,$8000
+ add hl,de                      ; unsigned compare of signed values
+ push hl
+ ld hl,(best_y)
+ ld de,$8000
+ add hl,de
+ pop de
+ or a
+ sbc hl,de                      ; best - cur
+ jr c,de_skip
+ jr z,de_skip
+ ld l,(ix+E_SY)
+ ld h,(ix+E_SY+1)
+ ld (best_y),hl
+ ld a,c
+ ld (best_i),a
+de_skip:
+ push de
+ ld de,ENT_SIZE
+ add ix,de
+ pop de
+ inc c
+ ld a,c
+ cp NENT
+ jr c,de_scan
+ ld a,(best_i)
+ cp $FF
+ ret z
+ ; clear its bit
+ ld b,a
+ inc b
+ ld a,$7F
+ rlca
+ djnz $-1
+ ld c,a                         ; mask with bit best_i cleared
+ ld a,(drawn)
+ and c
+ ld (drawn),a
+ ; ix = ents + best_i * 16
+ ld a,(best_i)
+ add a,a \ add a,a \ add a,a \ add a,a
+ ld e,a
+ ld d,0
+ ld ix,ents
+ add ix,de
+ call draw_one
+ jp de_pick
+
+; draw entity ix
+draw_one:
+ ld l,(ix+E_SET)
+ ld h,(ix+E_SET+1)
+ ld a,(hl)                      ; height
+ ld (spr_h),a
+ inc hl
+ push hl
+ ; frame index: base dir (down/right -> 0, left/up -> 1) * 5 + frame
+ ld a,(ix+E_DIR)
+ ld c,0
+ cp 1
+ jr z,do_b1
+ cp 2
+ jr nz,do_b0
+do_b1:
+ ld c,5
+do_b0:
+ ; mirrored for up (2) and right (3)
+ cp 2
+ ld a,0
+ jr c,do_nm
+ inc a
+do_nm:
+ ld (spr_mir),a
+ ld a,(ix+E_FRAME)
+ add a,c
+ ; offset = index * height * 6
+ ld l,a
+ ld h,0
+ ld a,(spr_h)
+ ld e,a
+ ld d,0
+ push hl
+ ld hl,0
+ ld b,6
+do_r6:
+ add hl,de
+ djnz do_r6
+ ex de,hl                       ; de = height*6
+ pop bc                         ; bc = index
+ ld hl,0
+ ld a,c
+ or a
+ jr z,do_m0
+ ld b,a
+do_mi:
+ add hl,de
+ djnz do_mi
+do_m0:
+ pop de
+ add hl,de
+ ld (spr_ptr),hl
+ ; box left = sx - 8 ; top = sy + FEET - h + 1  (biased by +32)
+ ld l,(ix+E_SX)
+ ld h,(ix+E_SX+1)
+ ld de,32-8
+ add hl,de
+ ld a,h
+ or a
+ ret nz                         ; off screen (left/right)
+ ld a,l
+ cp 96+32+8
+ ret nc
+ ld (spr_xb),a
+ ld l,(ix+E_SY)
+ ld h,(ix+E_SY+1)
+ ld a,(spr_h)
+ ld e,a
+ ld d,0
+ or a
+ sbc hl,de
+ ld de,32+FEET+1
+ add hl,de
+ ld a,h
+ or a
+ ret nz
+ ld a,l
+ cp 64+32
+ ret nc
+ ld (spr_yb),a
+ ; fall through
+draw_sprite:
+ ld a,(spr_xb)
+ and 7
+ ld (spr_s),a
+ ld b,a
+ ld a,$FF
+ inc b
+ jr dsp_mle
+dsp_ml:
+ srl a
+dsp_mle:
+ djnz dsp_ml
+ ld (spr_ml),a                  ; $FF >> s
+ ld a,(spr_s)
+ neg
+ add a,7
+ ld e,a
+ ld d,0
+ ld hl,rot7
+ add hl,de
+ ld (ps_rot0+1),hl              ; rotate right by s = enter rot7 at 7 - s
+ ld (ps_rot1+1),hl
+ ld a,(spr_xb)
+ rrca \ rrca \ rrca
+ and $1F
+ sub 4
+ ld (col_k),a                   ; first byte column (signed)
+ ld a,(spr_h)
+ ld b,a
+ ld a,(spr_yb)
+ ld c,a
+dsp_row:
+ push bc
+ ld a,c
+ sub 32
+ jp c,dsp_next
+ cp 64
+ jp nc,dsp_next
+ ld l,a
+ ld h,0
+ add hl,hl
+ add hl,hl
+ ld d,h
+ ld e,l
+ add hl,hl
+ add hl,de                      ; y * 12
+ ld a,(col_k)
+ ld e,a
+ rla
+ sbc a,a
+ ld d,a
+ add hl,de
+ ld (row_off),hl
+ ld hl,(spr_ptr)
+ ld de,spr_buf
+ ld a,(spr_mir)
+ or a
+ jr nz,dsp_mirror
+ ldi \ ldi \ ldi \ ldi \ ldi \ ldi
+ jr dsp_fetched
+dsp_mirror:
+ ld b,3
+dsp_mloop:
+ push bc
+ ld a,(hl)
+ inc hl
+ ld c,a
+ ld a,(hl)
+ inc hl
+ push hl
+ ld h,rev_table >> 8
+ ld l,a
+ ld a,(hl)
+ ld (de),a
+ inc de
+ ld l,c
+ ld a,(hl)
+ ld (de),a
+ inc de
+ pop hl
+ pop bc
+ djnz dsp_mloop
+dsp_fetched:
+ ld hl,spr3
+ ld a,(spr_buf+0) \ ld d,a \ ld a,(spr_buf+1) \ ld e,a \ ld c,$FF \ call pair_shift
+ ld a,(spr_buf+2) \ ld d,a \ ld a,(spr_buf+3) \ ld e,a \ ld c,0 \ call pair_shift
+ ld a,(spr_buf+4) \ ld d,a \ ld a,(spr_buf+5) \ ld e,a \ ld c,0 \ call pair_shift
+ ld hl,(row_off)
+ ld de,(back_b)
+ add hl,de
+ ex de,hl                       ; de = plane B byte
+ ld hl,(row_off)
+ ld bc,(back_a)
+ add hl,bc                      ; hl = plane A byte
+ ld ix,spr3
+ ld a,(col_k)
+ ld c,a
+ ld b,3
+dsp_col:
+ ld a,c
+ cp 12
+ jr nc,dsp_cskip                ; off screen (also negative)
+ ld a,(ix+0)
+ inc a
+ jr z,dsp_cskip                 ; nothing of the sprite in this byte
+ ld a,(hl)
+ and (ix+0)
+ or (ix+3)
+ ld (hl),a
+ ld a,(de)
+ and (ix+0)
+ or (ix+6)
+ ld (de),a
+dsp_cskip:
+ inc hl
+ inc de
+ inc ix
+ inc c
+ djnz dsp_col
+dsp_next:
+ ld hl,(spr_ptr)
+ ld de,6
+ add hl,de
+ ld (spr_ptr),hl
+ pop bc
+ inc c
+ dec b
+ jp nz,dsp_row
+ ret
+
+; [d e] shifted right by s with c filling in -> 3 bytes at (hl), hl += 3
+pair_shift:
+ ld a,(spr_s)
+ or a
+ jr z,ps_zero
+ ld a,d
+ps_rot0:
+ call rot7
+ ld d,a
+ ld a,e
+ps_rot1:
+ call rot7
+ ld e,a
+ ld a,(spr_ml)
+ ld b,a
+ ld a,d \ xor c \ and b \ xor c \ ld (hl),a \ inc hl
+ ld a,e \ xor d \ and b \ xor d \ ld (hl),a \ inc hl
+ ld a,c \ xor e \ and b \ xor e \ ld (hl),a \ inc hl
+ ret
+ps_zero:
+ ld (hl),d \ inc hl \ ld (hl),e \ inc hl \ ld (hl),c \ inc hl
+ ret
+
+rot7:
+ rrca \ rrca \ rrca \ rrca \ rrca \ rrca \ rrca
+ ret
+;----------------------------------------------------------------------------
+; variables
+;----------------------------------------------------------------------------
+save_sp:    .dw 0
+; ticks and frame_count live at fixed statVars addresses (read by the capture harness)
+next_tick:  .dw 0
+gphase:     .db 0
+gthird:     .db 0
+lo_row:     .dw 0
+hi_row:     .dw 0
+lo_ptr:     .dw 0
+hi_ptr:     .dw 0
+cmask:      .db 0
+flip_req:   .db 0
+disp_a:     .dw 0
+disp_b:     .dw 0
+back_a:     .dw 0
+back_b:     .dw 0
+seed:       .dw 0
+cur_map:    .db 0
+camx:       .dw 0
+camy:       .dw 0
+p_offx:     .dw 0
+p_offy:     .dw 0
+p_diff:     .db 0
+p_sum:      .db 0
+shift:      .db 0
+col0:       .dw 0
+crow0:      .dw 0
+line0:      .db 0
+rcol:       .db 0
+mcol:       .dw 0
+mrow:       .dw 0
+rline:      .db 0
+rleft:      .db 0
+dst_a:      .dw 0
+dst_b:      .dw 0
+dstride:    .dw 0
+cp_rowoff:  .dw 0
+occ_self:   .dw 0
+drawn:      .db 0
+best_y:     .dw 0
+best_i:     .db 0
+spr_h:      .db 0
+spr_mir:    .db 0
+spr_ptr:    .dw 0
+spr_xb:     .db 0
+spr_yb:     .db 0
+row_y:      .db 0
+col_k:      .db 0
+row_off:    .dw 0
+spr_buf:    .db 0,0,0,0,0,0
+spr3:       .db 0,0,0,0,0,0,0,0,0
+spr_s:      .db 0
+spr_ml:     .db 0
+
+; current map header (copied from the map table entry)
+m_hdr:
+m_cells:    .dw 0               ; low bytes of cell indices, row-major
+m_hib:      .dw 0               ; high bits, per row ceil(W/8) bytes
+m_bw:       .db 0
+m_w:        .db 0
+m_h:        .db 0
+m_cbase:    .dw 0               ; this map's cell data (16-aligned)
+m_cx0:      .dw 0
+m_cy0:      .dw 0
+m_rx0:      .db 0
+m_ry0:      .db 0
+m_rw:       .db 0
+m_rh:       .db 0
+m_grid:     .dw 0
+m_warps:    .dw 0
+m_npcs:     .dw 0
+M_HDR_SIZE = $ - m_hdr
+
+ents:
+ .fill NENT*ENT_SIZE,0
+
+code_end:
+ .echo "code ends at ",code_end
+
+rev_pad = $ & 255
+ .fill (256 - rev_pad) & 255, 0
+rev_table:
+#include "rev.inc"
+
+#include "data.inc"
+
+plane3:
+ .fill 768,0
+prog_end:
+ .echo "program ends at ",prog_end

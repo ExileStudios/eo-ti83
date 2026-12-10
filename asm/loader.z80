@@ -1,0 +1,136 @@
+;============================================================================
+; Stub boot ROM for the emulator capture (NOT TI-OS).
+;
+; TI's TI-83 Plus OS download sits behind a sign-up form, so the capture runs
+; the program on TilEm's TI-83 Plus hardware emulation with this tiny loader
+; in the boot page instead. It does what TI-OS / MirageOS do before running
+; an assembly program: RAM cleared, LCD on, IM 1 with interrupts acknowledged,
+; IY = flags, program bytes copied to userMem ($9D95), then a call to the
+; entry after the MirageOS header. The program itself uses no OS calls.
+;
+; ROM layout (built by tools/build_rom.py):
+;   page $00  offset 0     : page0.bin (reset + IM 1 handler)
+;   page $0F  offset 0     : 768-byte 1-bit boot screen
+;   page $10+ offset 0     : dw size, then the program bytes (after $BB6D)
+;   page $1F  offset 0     : this file (stub at $8000, main copied to $F000)
+;============================================================================
+
+ .org $8000                     ; reset: PC = $8000, page $1F in bank B
+stub:
+ di
+ ld a,$06                       ; memory mode 0: $C000 = RAM page 0
+ out (4),a
+ ld sp,$FFC6
+ ld hl,$8000 + (main_src - stub)
+ ld de,$F000
+ ld bc,main_end - main
+ ldir
+ jp main
+main_src:
+
+ .org $F000
+main:
+ ld a,$41                       ; bank B ($8000-$BFFF) = RAM page 1
+ out (7),a
+ ld hl,$8000                    ; clear RAM below the loader
+ ld de,$8001
+ ld bc,$6FFF
+ ld (hl),0
+ ldir
+ ; LCD: 8-bit, X auto-increment, on
+ call busy \ ld a,$01 \ out ($10),a
+ call busy \ ld a,$05 \ out ($10),a
+ call busy \ ld a,$03 \ out ($10),a
+ call busy \ ld a,$F0 \ out ($10),a   ; contrast
+ ; boot screen from page $0F
+ ld a,$0F
+ out (6),a
+ ld hl,$4000
+ ld d,0
+scr_col:
+ call busy
+ ld a,$20
+ add a,d
+ out ($10),a
+ call busy
+ ld a,$80
+ out ($10),a
+ push hl
+ ld b,64
+scr_row:
+ call busy
+ ld a,(hl)
+ out ($11),a
+ push de
+ ld de,12
+ add hl,de
+ pop de
+ djnz scr_row
+ pop hl
+ inc hl
+ inc d
+ ld a,d
+ cp 12
+ jr c,scr_col
+ ; program: size at page $10, bytes follow; copy to userMem
+ ld a,$10
+ ld (page),a
+ out (6),a
+ ld hl,($4000)
+ ld b,h
+ ld c,l
+ ld hl,$4002
+ ld de,$9D95
+copy:
+ ld a,b
+ or c
+ jr z,copied
+ ldi
+ ld a,h
+ cp $80
+ jr c,copy
+ ld a,(page)
+ inc a
+ ld (page),a
+ out (6),a
+ ld hl,$4000
+ jr copy
+copied:
+ ld a,$00
+ out (6),a
+ ; OS-like state for an assembly program
+ ld iy,$89F0
+ im 1
+ ld a,$08
+ out (3),a
+ ld a,$0B
+ out (3),a
+ ei
+ ld b,150                       ; ~1.3 s at 118 Hz on the boot screen
+pause:
+ halt
+ djnz pause
+ ; MirageOS header: $9D95 ret, $9D96 type, 30-byte icon, description, code
+ ld hl,$9D95+2+30
+skip:
+ ld a,(hl)
+ inc hl
+ or a
+ jr nz,skip
+ ld (entry+1),hl
+entry:
+ call $0000
+ ; the program returned
+ di
+done:
+ halt
+ jr done
+
+busy:
+ in a,($10)
+ rla
+ jr c,busy
+ ret
+
+page: .db 0
+main_end:

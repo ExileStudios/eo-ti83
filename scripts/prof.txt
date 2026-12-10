@@ -1,0 +1,3 @@
+2000 down RIGHT
+5000 up RIGHT
+6000 end

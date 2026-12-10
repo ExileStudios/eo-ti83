@@ -1,0 +1,8 @@
+build/
+work/
+video/
+mockup/
+eo-data/
+__pycache__/
+*.rom
+*.8xu

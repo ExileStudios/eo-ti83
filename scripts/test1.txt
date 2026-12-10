@@ -1,0 +1,6 @@
+# boot only
+1600 down RIGHT
+2300 up RIGHT
+2600 down DOWN
+3100 up DOWN
+4000 end
